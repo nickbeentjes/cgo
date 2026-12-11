@@ -1,5 +1,7 @@
 # cgo
 
+[![CI](https://github.com/nickbeentjes/cgo/actions/workflows/ci.yml/badge.svg)](https://github.com/nickbeentjes/cgo/actions/workflows/ci.yml)
+
 Jump between [Claude Code](https://claude.com/claude-code) projects from one terminal picker.
 
 ## What it does
@@ -163,9 +165,9 @@ What is tested, and what is not:
   use the network.
 - The curses UI (drawing and key handling) has **no automated tests**. It is
   checked by hand.
-- There is no hosted CI yet. The tests were run locally on macOS with Python
-  3.9 and 3.14. cgo is developed and used on macOS; neither the tests nor the
-  interactive UI have been exercised on Linux.
+- CI (`.github/workflows/ci.yml`) runs ruff and the unit tests on Linux
+  (Python 3.9 and 3.14) and macOS (Python 3.14). cgo is developed and used on
+  macOS; the interactive UI has not been exercised on Linux.
 
 ## License
 
