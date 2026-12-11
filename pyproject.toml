@@ -1,0 +1,28 @@
+# cgo is a single-file script, not a package: this file only configures the
+# development tools (ruff and pytest).
+
+[tool.ruff]
+target-version = "py39"
+line-length = 100
+extend-include = ["cgo"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # import sorting
+    "B",   # bugbear
+    "C4",  # comprehensions
+    "SIM", # simplifications
+    "UP",  # modern syntax for the target version
+    "BLE", # blind `except Exception`
+    "RUF",
+]
+ignore = [
+    "SIM105", # try/except/pass with a comment reads better than contextlib.suppress here
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"

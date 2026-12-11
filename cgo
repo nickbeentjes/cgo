@@ -1,466 +1,811 @@
 #!/usr/bin/env python3
-"""
-go — Claude Code project navigator
-Find all Claude Code projects, navigate with arrow keys, launch with Enter.
+"""cgo — Claude Code project navigator.
+
+Find the Claude Code projects under a directory tree, pick one with the arrow
+keys and launch ``claude`` in it. Everything above the ``App`` class is plain
+logic with no curses dependency, so it can be imported and unit-tested.
 """
 
+from __future__ import annotations
+
+import argparse
 import curses
+import locale
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
-CLAUDE_BINARY = '/Users/kees/.local/bin/claude'
-SEARCH_ROOT = Path.home()
-CLONE_ROOT = Path('/Users/kees/.nick')  # where cloned repos land
-GITHUB_USER = 'nickbeentjes'
-MAX_DEPTH = 8
-SKIP_DIRS = {
-    'node_modules', '__pycache__', '.venv', 'venv', 'env',
-    'Library', 'Applications', 'Music', 'Movies', 'Pictures',
-    'Downloads', 'Desktop', '.Trash', 'build', 'dist', '.npm',
-    '.cache', 'site-packages', 'Pods', 'DerivedData', '.gradle',
-}
+__version__ = "0.2.0"
+
+MAX_DEPTH = 8  # directory levels below the search root that are scanned
+CACHE_MAX_AGE = 3600  # seconds before the cached project list is rescanned
+CLONE_TIMEOUT = 120  # seconds allowed for `git clone`
+
+# Directory names that are never scanned and never listed.
+PRUNE_DIRS = frozenset(
+    {".git", ".npm", "DerivedData", "Library", "Pods", "__pycache__", "node_modules"}
+)
+
+ENV_SEARCH_ROOT = "CGO_SEARCH_ROOT"
+ENV_CLONE_DIR = "CGO_CLONE_DIR"
+ENV_GITHUB_USER = "CGO_GITHUB_USER"
+ENV_CLAUDE_BIN = "CGO_CLAUDE_BIN"
+ENV_SKIP_PERMISSIONS = "CGO_SKIP_PERMISSIONS"
+
+SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
+
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"", "0", "false", "no", "off"})
+
+_OWNER_PATTERN = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+_NAME_PATTERN = r"[A-Za-z0-9._-]+"
+_OWNER_RE = re.compile(_OWNER_PATTERN)
+_NAME_RE = re.compile(_NAME_PATTERN)
+_OWNER_REPO_RE = re.compile(f"{_OWNER_PATTERN}/{_NAME_PATTERN}")
+_URL_PREFIXES = ("https://", "ssh://", "git@")
+_URL_RE = re.compile(r"(?:https://|ssh://|git@)[A-Za-z0-9][A-Za-z0-9._~:/@%+-]*")
 
 
-CACHE_FILE = Path.home() / '.cache' / 'cgo_dirs.txt'
-CACHE_MAX_AGE = 3600  # seconds — rescan after 1 hour
+class ConfigError(Exception):
+    """A setting is invalid or a required program is missing."""
 
 
-def has_conversations(project_dir: Path) -> bool:
-    """Check if Claude Code has any saved conversations for this directory."""
-    encoded = re.sub(r'[^a-zA-Z0-9]', '-', str(project_dir))
-    conv_dir = Path.home() / '.claude' / 'projects' / encoded
-    if not conv_dir.exists():
+class CloneError(Exception):
+    """The clone prompt input cannot be turned into a safe `git clone`."""
+
+
+# ── Configuration ───────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Config:
+    search_root: Path
+    clone_dir: Path
+    github_user: str  # "" means: detect on first use
+    claude_bin: str  # "" means: look up `claude` on PATH
+    skip_permissions: bool
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="cgo",
+        description="Find Claude Code projects, pick one, and launch claude in it.",
+        epilog="Options can also be set with CGO_* environment variables; "
+        "flags take precedence. See the README for details.",
+    )
+    parser.add_argument("--version", action="version", version=f"cgo {__version__}")
+    parser.add_argument(
+        "--search-root",
+        metavar="DIR",
+        help=f"directory tree to scan for projects (env {ENV_SEARCH_ROOT}; "
+        "default: home directory)",
+    )
+    parser.add_argument(
+        "--clone-dir",
+        metavar="DIR",
+        help=f"where cloned repositories are placed (env {ENV_CLONE_DIR}; default: ~/code)",
+    )
+    parser.add_argument(
+        "--github-user",
+        metavar="USER",
+        help=f"GitHub user for short repo names in clone mode (env {ENV_GITHUB_USER}; "
+        "default: detected from git config or gh)",
+    )
+    parser.add_argument(
+        "--claude-bin",
+        metavar="PATH",
+        help=f"claude executable to launch (env {ENV_CLAUDE_BIN}; default: `claude` on PATH)",
+    )
+    parser.add_argument(
+        SKIP_PERMISSIONS_FLAG,
+        dest="skip_permissions",
+        action="store_true",
+        help=f"pass {SKIP_PERMISSIONS_FLAG} to claude, so it runs tools without asking "
+        f"(env {ENV_SKIP_PERMISSIONS}=1; default: off). Only for projects you trust.",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="print the discovered project directories and exit (no UI)",
+    )
+    parser.add_argument(
+        "--rescan",
+        action="store_true",
+        help="ignore the cached project list and scan again",
+    )
+    return parser.parse_args(argv)
+
+
+def parse_bool(name: str, value: str) -> bool:
+    """Parse a boolean environment variable strictly; unknown values are errors."""
+    normalised = value.strip().lower()
+    if normalised in _TRUE_VALUES:
+        return True
+    if normalised in _FALSE_VALUES:
         return False
-    return any(conv_dir.glob('*.jsonl'))
+    raise ConfigError(f"{name} must be 1/true/yes/on or 0/false/no/off, not {value!r}")
 
 
-def is_gsd_subdir(path: Path) -> bool:
-    """True if this looks like a GSD workspace/worktree sub-directory, not a real project."""
-    parts = path.parts
-    # GSD creates worktrees under .planning/worktrees/ or workspaces under .nick/
-    # Filter out anything whose parent already has .claude (it's a nested hit, not a project root)
-    for i in range(len(parts) - 1):
-        parent = Path(*parts[:i + 1])
-        if (parent / '.planning').exists() and parent != path:
-            return True
-    return False
+def _absolute(value: str) -> Path:
+    return Path(value).expanduser().resolve()
 
 
-def load_cache():
-    import time
-    if not CACHE_FILE.exists():
-        return None
-    age = time.time() - CACHE_FILE.stat().st_mtime
-    if age > CACHE_MAX_AGE:
-        return None
+def resolve_config(args: argparse.Namespace, env=None) -> Config:
+    """Combine CLI flags, environment variables and defaults, in that order.
+
+    An empty environment variable counts as unset.
+    """
+    env = os.environ if env is None else env
+    home = Path.home().resolve()
+
+    def setting(flag_value, env_name: str) -> str:
+        return flag_value or env.get(env_name, "")
+
+    search_root = setting(args.search_root, ENV_SEARCH_ROOT)
+    clone_dir = setting(args.clone_dir, ENV_CLONE_DIR)
+    github_user = setting(args.github_user, ENV_GITHUB_USER).strip()
+
+    if github_user and not _OWNER_RE.fullmatch(github_user):
+        raise ConfigError(f"{github_user!r} is not a valid GitHub user name")
+
+    root = _absolute(search_root) if search_root else home
+    if not root.is_dir():
+        raise ConfigError(f"search root {str(root)!r} is not a directory")
+
+    return Config(
+        search_root=root,
+        clone_dir=_absolute(clone_dir) if clone_dir else home / "code",
+        github_user=github_user,
+        claude_bin=setting(args.claude_bin, ENV_CLAUDE_BIN),
+        skip_permissions=args.skip_permissions
+        or parse_bool(ENV_SKIP_PERMISSIONS, env.get(ENV_SKIP_PERMISSIONS, "")),
+    )
+
+
+def resolve_claude_bin(override: str = "") -> str:
+    """Return the path of the claude executable or raise ConfigError."""
+    found = shutil.which(os.path.expanduser(override) if override else "claude")
+    if found:
+        return found
+    if override:
+        raise ConfigError(f"claude executable {override!r} was not found or is not executable")
+    raise ConfigError(
+        "`claude` was not found on PATH. Install Claude Code, or point "
+        f"--claude-bin / {ENV_CLAUDE_BIN} at the executable."
+    )
+
+
+def _capture(cmd, timeout: float) -> str:
+    """Run a command and return its stripped stdout, or "" on any failure."""
     try:
-        lines = CACHE_FILE.read_text().strip().splitlines()
-        return [Path(l) for l in lines if l]
-    except Exception:
-        return None
+        result = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def save_cache(dirs):
+def detect_github_user() -> str:
+    """Best-effort GitHub login: `git config github.user`, then the gh CLI."""
+    attempts = (
+        (["git", "config", "--get", "github.user"], 5),
+        (["gh", "api", "user", "--jq", ".login"], 10),
+    )
+    for cmd, timeout in attempts:
+        login = _capture(cmd, timeout)
+        if _OWNER_RE.fullmatch(login):
+            return login
+    return ""
+
+
+# ── Project discovery ───────────────────────────────────────────────────────
+
+
+def claude_home() -> Path:
+    """Claude Code's per-user directory (global config and saved sessions)."""
+    return Path.home().resolve() / ".claude"
+
+
+def encode_project_path(path: Path) -> str:
+    """Name Claude Code gives a project's session folder in ~/.claude/projects.
+
+    The encoding is lossy (`a/b` and `a-b` collide), so it is only ever used
+    to look a known directory up, never to decode a folder name.
+    """
+    return re.sub(r"[^a-zA-Z0-9]", "-", str(path))
+
+
+def _has_transcripts(session_dir: Path) -> bool:
+    return any(session_dir.glob("*.jsonl"))
+
+
+def session_index(claude_dir=None) -> set[str]:
+    """Encoded names of every project that has at least one saved session."""
+    projects = (claude_dir or claude_home()) / "projects"
     try:
-        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CACHE_FILE.write_text('\n'.join(str(d) for d in dirs))
-    except Exception:
-        pass
+        return {e.name for e in projects.iterdir() if e.is_dir() and _has_transcripts(e)}
+    except OSError:
+        return set()
 
 
-def find_claude_dirs(force_rescan=False):
-    """Locate directories with Claude Code activity, with caching."""
+def has_conversations(project_dir: Path, claude_dir=None) -> bool:
+    """True if Claude Code has a saved session for this directory."""
+    session_dir = (claude_dir or claude_home()) / "projects" / encode_project_path(project_dir)
+    try:
+        return _has_transcripts(session_dir)
+    except OSError:
+        return False
+
+
+def find_projects(search_root: Path, claude_dir=None) -> list[Path]:
+    """Walk the tree under search_root and return the project directories.
+
+    A directory is a project if it has a saved Claude Code session, contains a
+    `.claude/` directory (other than the per-user one), or contains CLAUDE.md.
+    Directories nested inside a project that has a `.planning/` directory are
+    skipped: those are GSD worktrees and workspaces, not separate projects.
+    """
+    claude_dir = claude_dir or claude_home()
+    sessions = session_index(claude_dir)
+    projects = []
+
+    for dirpath, dirnames, filenames in os.walk(search_root):
+        path = Path(dirpath)
+        depth = len(path.relative_to(search_root).parts)
+
+        has_project_config = ".claude" in dirnames and path / ".claude" != claude_dir
+        if has_project_config or "CLAUDE.md" in filenames or encode_project_path(path) in sessions:
+            projects.append(path)
+
+        if depth >= MAX_DEPTH or (depth > 0 and ".planning" in dirnames):
+            dirnames[:] = []
+        else:
+            dirnames[:] = [d for d in dirnames if d not in PRUNE_DIRS and path / d != claude_dir]
+
+    return sorted(projects)
+
+
+def cache_file() -> Path:
+    return Path.home() / ".cache" / "cgo" / "projects.txt"
+
+
+def load_cache(search_root: Path, path=None, max_age: float = CACHE_MAX_AGE):
+    """Return the cached project list, or None if the cache is missing, stale,
+    unreadable, or was written for a different search root."""
+    path = path or cache_file()
+    try:
+        if time.time() - path.stat().st_mtime > max_age:
+            return None
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not lines or lines[0] != f"root\t{search_root}":
+        return None
+    return [p for p in map(Path, filter(None, lines[1:])) if p.is_dir()]
+
+
+def save_cache(search_root: Path, projects, path=None) -> None:
+    """Write the project list. The cache is only an optimisation, so a failed
+    write is ignored."""
+    path = path or cache_file()
+    lines = [f"root\t{search_root}", *map(str, projects)]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        return
+
+
+def clear_cache(path=None) -> None:
+    try:
+        (path or cache_file()).unlink()
+    except OSError:
+        return
+
+
+def load_projects(search_root: Path, force_rescan: bool = False) -> list[Path]:
+    """Project list for search_root, served from the cache when it is fresh."""
     if not force_rescan:
-        cached = load_cache()
+        cached = load_cache(search_root)
         if cached is not None:
             return cached
+    projects = find_projects(search_root)
+    save_cache(search_root, projects)
+    return projects
 
-    home = str(SEARCH_ROOT)
-    global_claude = SEARCH_ROOT / '.claude'
-    results = set()
 
-    # Build session index from ~/.claude/projects/ — the authoritative source.
-    # Encoding: re.sub(r'[^a-zA-Z0-9]', '-', str(path))
-    # We can't reverse it perfectly, so instead we encode every candidate dir
-    # and check if it matches a known session entry. O(1) lookup per dir.
-    session_encoded: set[str] = set()
-    claude_projects = SEARCH_ROOT / '.claude' / 'projects'
-    if claude_projects.exists():
-        session_encoded = {
-            entry.name
-            for entry in claude_projects.iterdir()
-            if entry.is_dir() and any(entry.glob('*.jsonl'))
-        }
-
-    # Single find pass — check each dir against all three conditions
+def display_path(path: Path) -> str:
+    """Format a path for display, abbreviating the home directory to `~`."""
     try:
-        out = subprocess.check_output(
-            ['find', home, '-maxdepth', str(MAX_DEPTH), '-type', 'd',
-             '-not', '-path', '*/node_modules/*',
-             '-not', '-path', '*/.git/*',
-             '-not', '-path', '*/Library/*',
-             '-not', '-path', '*/DerivedData/*',
-             '-not', '-path', '*/.npm/*',
-             '-not', '-path', '*/__pycache__/*',
-             '-not', '-path', '*/Pods/*'],
-            stderr=subprocess.DEVNULL, text=True, timeout=60
-        )
-        for line in out.strip().splitlines():
-            p = Path(line)
-            s = str(p)
-
-            # Skip anything inside ~/.claude (global config, not a project)
-            if s.startswith(str(global_claude)):
-                continue
-
-            # Condition 1: has a Claude session in ~/.claude/projects/
-            if session_encoded:
-                if re.sub(r'[^a-zA-Z0-9]', '-', s) in session_encoded:
-                    results.add(p)
-                    continue
-
-            # Condition 2: has a .claude/ subdir inside the project
-            if (p / '.claude').exists():
-                results.add(p)
-                continue
-
-            # Condition 3: has a CLAUDE.md
-            if (p / 'CLAUDE.md').exists():
-                results.add(p)
-
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        pass
-
-    # Filter out GSD worktree/workspace sub-directories
-    filtered = [d for d in sorted(results) if not is_gsd_subdir(d)]
-
-    save_cache(filtered)
-    return filtered
-
-
-def fmt(p: Path) -> str:
-    """Format path for display using ~ shorthand."""
-    try:
-        rel = p.relative_to(SEARCH_ROOT)
-        return '~/' + str(rel)
+        relative = path.relative_to(Path.home().resolve())
     except ValueError:
-        return str(p)
+        return str(path)
+    return f"~/{relative}" if relative.parts else "~"
+
+
+# ── Launching and cloning ───────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Launch:
+    """What to do once the UI has closed: run claude in `directory`."""
+
+    directory: Path
+    resume: bool
+
+
+def build_claude_command(claude_bin: str, resume: bool, skip_permissions: bool) -> list[str]:
+    """argv for claude.
+
+    `--continue` resumes the most recent session in the directory. The
+    permission bypass is only added when the user explicitly enabled it.
+    """
+    command = [claude_bin]
+    if resume:
+        command.append("--continue")
+    if skip_permissions:
+        command.append(SKIP_PERMISSIONS_FLAG)
+    return command
+
+
+def is_short_repo_name(text: str) -> bool:
+    """True for a bare repo name, which needs a GitHub user to become a URL."""
+    return "/" not in text and ":" not in text
+
+
+def _strip_git_suffix(text: str) -> str:
+    return text[: -len(".git")] if text.endswith(".git") else text
+
+
+def resolve_clone(text: str, clone_dir: Path, github_user: str = "") -> tuple[str, Path]:
+    """Turn clone prompt input into (url, destination) or raise CloneError.
+
+    Accepted: `repo`, `owner/repo`, or an https://, ssh:// or git@ URL. Anything
+    else is rejected, including option-like input (leading `-`) and git's other
+    transports (`ext::`, `file://`, local paths).
+    """
+    text = text.strip()
+    if not text:
+        raise CloneError("enter a repo name, user/repo or URL")
+    if text.startswith("-"):
+        raise CloneError("repo must not start with '-'")
+
+    if text.startswith(_URL_PREFIXES):
+        if not _URL_RE.fullmatch(text):
+            raise CloneError("URL contains unsupported characters")
+        url = text
+        name = _strip_git_suffix(re.split(r"[/:]", text.rstrip("/"))[-1])
+    else:
+        slug = _strip_git_suffix(text)
+        if _NAME_RE.fullmatch(slug):
+            if not github_user:
+                raise CloneError(
+                    f"no GitHub user known; enter user/{slug} or set {ENV_GITHUB_USER}"
+                )
+            slug = f"{github_user}/{slug}"
+        elif not _OWNER_REPO_RE.fullmatch(slug):
+            raise CloneError("expected a repo name, user/repo, or an https/ssh URL")
+        url = f"git@github.com:{slug}.git"
+        name = slug.split("/")[1]
+
+    if not _NAME_RE.fullmatch(name) or name in {".", ".."} or name.startswith("-"):
+        raise CloneError("cannot derive a safe directory name from that repo")
+
+    destination = clone_dir / name
+    if destination.exists():
+        raise CloneError(f"{display_path(destination)} already exists")
+    return url, destination
+
+
+def build_clone_command(url: str, destination: Path) -> list[str]:
+    # `--` stops git from ever reading the URL or destination as an option.
+    return ["git", "clone", "--", url, str(destination)]
+
+
+def last_line(text: str) -> str:
+    """Last non-empty line of text, or "" if there is none."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def run_clone(url: str, destination: Path) -> str:
+    """Run `git clone`. Returns "" on success, otherwise a one-line error."""
+    try:
+        result = subprocess.run(
+            build_clone_command(url, destination),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=CLONE_TIMEOUT,
+            check=False,
+            # Fail instead of prompting for credentials behind the curses UI.
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        return f"clone timed out after {CLONE_TIMEOUT}s"
+    except OSError as exc:
+        return f"could not run git: {exc.strerror or exc}"
+    if result.returncode == 0:
+        return ""
+    return (
+        last_line(result.stderr)
+        or last_line(result.stdout)
+        or f"git clone failed (exit status {result.returncode})"
+    )
+
+
+def exec_claude(claude_bin: str, launch: Launch, skip_permissions: bool) -> int:
+    """Replace this process with claude. Only returns (non-zero) on failure."""
+    command = build_claude_command(claude_bin, launch.resume, skip_permissions)
+    try:
+        os.chdir(launch.directory)
+        print(f"\n  → {display_path(launch.directory)}\n", flush=True)
+        os.execv(claude_bin, command)
+    except OSError as exc:
+        print(f"cgo: error: cannot launch claude in {launch.directory}: {exc}", file=sys.stderr)
+    return 1
+
+
+# ── Curses UI ───────────────────────────────────────────────────────────────
+
+MIN_HEIGHT = 5
+MIN_WIDTH = 30
+
+PAIR_CHROME = 1  # header / footer
+PAIR_SELECTED = 2
+PAIR_ROW = 3
+PAIR_INPUT = 4
+PAIR_DIM = 5
+PAIR_ERROR = 6
+
+KEYS_ENTER = (curses.KEY_ENTER, 10, 13)
+KEYS_BACKSPACE = (curses.KEY_BACKSPACE, 127, 8)
+KEY_ESC = 27
+
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
 class App:
-    def __init__(self, stdscr):
+    def __init__(self, stdscr, config: Config, force_rescan: bool = False):
         self.stdscr = stdscr
-        self.all_dirs = []
-        self.filtered = []
+        self.config = config
+        self.force_rescan = force_rescan
+        self.github_user = config.github_user
+
+        self.all_dirs: list[Path] = []
+        self.filtered: list[Path] = []
         self.selected = 0
         self.scroll = 0
-        self.query = ''
+        self.query = ""
         self.filter_mode = False
         self.clone_mode = False
-        self.clone_input = ''
-        self.clone_status = ''   # feedback line after clone attempt
+        self.clone_input = ""
+        self.clone_status = ""
         self.clone_error = False
+        self.loading = False
+        self._scan_result = None  # handed over from the scan thread
+        self._scan_lock = threading.Lock()
+
+        self.colors = self._init_colors()
+        self.stdscr.timeout(100)  # getch() returns 10x a second to animate the spinner
+
+    @staticmethod
+    def _init_colors() -> bool:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass  # terminal cannot hide the cursor; purely cosmetic
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(PAIR_CHROME, curses.COLOR_CYAN, -1)
+            curses.init_pair(PAIR_SELECTED, curses.COLOR_BLACK, curses.COLOR_CYAN)
+            curses.init_pair(PAIR_ROW, curses.COLOR_GREEN, -1)
+            curses.init_pair(PAIR_INPUT, curses.COLOR_YELLOW, -1)
+            curses.init_pair(PAIR_DIM, curses.COLOR_WHITE, -1)
+            curses.init_pair(PAIR_ERROR, curses.COLOR_RED, -1)
+        except curses.error:
+            return False  # monochrome terminal
+        return True
+
+    def _attr(self, pair: int, extra: int = 0) -> int:
+        if self.colors:
+            return curses.color_pair(pair) | extra
+        return extra | (curses.A_REVERSE if pair == PAIR_SELECTED else 0)
+
+    def _put(self, y: int, x: int, text: str, attr: int = 0) -> None:
+        """addstr that clips to the window and never writes the last column,
+        so a small or resized terminal cannot make it raise."""
+        h, w = self.stdscr.getmaxyx()
+        if not (0 <= y < h and 0 <= x < w - 1):
+            return
+        try:
+            self.stdscr.addstr(y, x, text[: w - 1 - x], attr)
+        except curses.error:
+            pass  # e.g. a double-width character straddling the right edge
+
+    # ── Data ────────────────────────────────────────────────────────────────
+
+    def start_search(self, force_rescan: bool = False) -> None:
+        if self.loading:
+            return
         self.loading = True
-        self.status = ''
 
-        curses.curs_set(0)
-        curses.start_color()
-        curses.use_default_colors()
-
-        # Color scheme
-        curses.init_pair(1, curses.COLOR_CYAN,   -1)          # header / footer
-        curses.init_pair(2, curses.COLOR_BLACK,  curses.COLOR_CYAN)   # selected row
-        curses.init_pair(3, curses.COLOR_GREEN,  -1)          # normal row
-        curses.init_pair(4, curses.COLOR_YELLOW, -1)          # filter input
-        curses.init_pair(5, curses.COLOR_WHITE,  -1)          # dim text
-        curses.init_pair(6, curses.COLOR_RED,    -1)          # error
-
-        self.stdscr.timeout(100)  # 100ms timeout for getch (for spinner)
-
-    def start_search(self, force_rescan=False):
-        self.loading = True
         def worker():
-            dirs = find_claude_dirs(force_rescan=force_rescan)
-            self.all_dirs = dirs
-            self.apply_filter()
-            self.loading = False
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+            try:
+                dirs = load_projects(self.config.search_root, force_rescan=force_rescan)
+            except OSError:
+                dirs = []
+            with self._scan_lock:
+                self._scan_result = dirs
 
-    def apply_filter(self):
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _collect_scan(self) -> None:
+        """Apply a finished scan on the UI thread."""
+        with self._scan_lock:
+            result, self._scan_result = self._scan_result, None
+        if result is not None:
+            self.all_dirs = result
+            self.loading = False
+            self.apply_filter()
+
+    def apply_filter(self) -> None:
         q = self.query.lower()
-        if not q:
-            self.filtered = self.all_dirs[:]
-        else:
-            self.filtered = [d for d in self.all_dirs if q in fmt(d).lower()]
+        self.filtered = [d for d in self.all_dirs if q in display_path(d).lower()]
         self.selected = 0
         self.scroll = 0
 
-    def draw(self):
+    def _page_size(self) -> int:
+        return max(1, self.stdscr.getmaxyx()[0] - 3)
+
+    # ── Drawing ─────────────────────────────────────────────────────────────
+
+    def draw(self) -> None:
         h, w = self.stdscr.getmaxyx()
         self.stdscr.erase()
 
-        # ── Header ──────────────────────────────────────────────────────────
-        header = '  ⚡ go  —  Claude Code Project Navigator  '
-        self.stdscr.attron(curses.color_pair(1) | curses.A_BOLD)
-        self.stdscr.addstr(0, 0, header.ljust(w)[:w])
-        self.stdscr.attroff(curses.color_pair(1) | curses.A_BOLD)
-
-        # ── Loading spinner ──────────────────────────────────────────────────
-        if self.loading:
-            frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
-            import time
-            frame = frames[int(time.time() * 10) % len(frames)]
-            msg = f'  {frame}  Scanning for Claude Code projects…'
-            self.stdscr.attron(curses.color_pair(5))
-            self.stdscr.addstr(2, 0, msg[:w])
-            self.stdscr.attroff(curses.color_pair(5))
+        if h < MIN_HEIGHT or w < MIN_WIDTH:
+            self._put(0, 0, "terminal too small")
             self.stdscr.refresh()
             return
 
-        # ── Directory list ───────────────────────────────────────────────────
-        list_h = h - 3  # rows for the list (header + footer)
-        dirs = self.filtered
+        header = "  cgo — Claude Code project navigator"
+        self._put(0, 0, header.ljust(w), self._attr(PAIR_CHROME, curses.A_BOLD))
+        if self.config.skip_permissions:
+            warning = " permission prompts OFF "
+            self._put(0, w - 1 - len(warning), warning, self._attr(PAIR_ERROR, curses.A_BOLD))
 
-        if not dirs:
-            self.stdscr.attron(curses.color_pair(5))
-            self.stdscr.addstr(2, 0, '  (no projects found)' [:w])
-            self.stdscr.attroff(curses.color_pair(5))
+        if self.loading:
+            frame = SPINNER[int(time.time() * 10) % len(SPINNER)]
+            self._put(2, 0, f"  {frame}  Scanning for Claude Code projects…", self._attr(PAIR_DIM))
+        elif not self.filtered:
+            self._put(2, 0, "  (no projects found)", self._attr(PAIR_DIM))
         else:
-            # Clamp scroll so selected is always visible
-            if self.selected < self.scroll:
-                self.scroll = self.selected
-            elif self.selected >= self.scroll + list_h:
-                self.scroll = self.selected - list_h + 1
+            self._draw_list(h, w)
 
-            visible = dirs[self.scroll:self.scroll + list_h]
-            for i, d in enumerate(visible):
-                row = i + 1
-                idx = i + self.scroll
-                label = fmt(d)
-                # Check if project has a .planning dir (GSD projects get a marker)
-                marker = ' ✦' if (d / '.planning').exists() else ''
-                display = f'  {label}{marker}'
-                if len(display) > w - 1:
-                    display = '  …' + label[-(w - 6):] + marker
-
-                if idx == self.selected:
-                    self.stdscr.attron(curses.color_pair(2) | curses.A_BOLD)
-                    self.stdscr.addstr(row, 0, display.ljust(w)[:w])
-                    self.stdscr.attroff(curses.color_pair(2) | curses.A_BOLD)
-                else:
-                    self.stdscr.attron(curses.color_pair(3))
-                    try:
-                        self.stdscr.addstr(row, 0, display[:w - 1])
-                    except curses.error:
-                        pass
-                    self.stdscr.attroff(curses.color_pair(3))
-
-        # ── Clone overlay ────────────────────────────────────────────────────
         if self.clone_mode:
             self._draw_clone_overlay(h, w)
-            return
-
-        # ── Footer ───────────────────────────────────────────────────────────
-        if self.filter_mode:
-            footer = f'  / {self.query}█'
-            self.stdscr.attron(curses.color_pair(4) | curses.A_BOLD)
         else:
-            count = f'{self.selected + 1}/{len(dirs)}' if dirs else '0/0'
-            footer = f'  ↑↓ navigate   enter launch   / filter   c clone   r rescan   q quit   [{count}]'
-            self.stdscr.attron(curses.color_pair(1))
-
-        try:
-            self.stdscr.addstr(h - 1, 0, footer.ljust(w)[:w])
-        except curses.error:
-            pass
-        self.stdscr.attroff(curses.color_pair(1) | curses.color_pair(4) | curses.A_BOLD)
-
+            self._draw_footer(h, w)
         self.stdscr.refresh()
 
-    def _draw_clone_overlay(self, h, w):
-        """Draw the clone input box over the list."""
+    def _draw_list(self, h: int, w: int) -> None:
+        list_h = h - 3  # header, spacer and footer
+        if self.selected < self.scroll:
+            self.scroll = self.selected
+        elif self.selected >= self.scroll + list_h:
+            self.scroll = self.selected - list_h + 1
+
+        for i, directory in enumerate(self.filtered[self.scroll : self.scroll + list_h]):
+            label = display_path(directory)
+            # GSD projects (those with a .planning directory) get a marker.
+            marker = " ✦" if (directory / ".planning").exists() else ""
+            text = f"  {label}{marker}"
+            if len(text) > w - 1:
+                text = "  …" + label[-(w - 6 - len(marker)) :] + marker
+            if i + self.scroll == self.selected:
+                self._put(i + 1, 0, text.ljust(w), self._attr(PAIR_SELECTED, curses.A_BOLD))
+            else:
+                self._put(i + 1, 0, text, self._attr(PAIR_ROW))
+
+    def _draw_footer(self, h: int, w: int) -> None:
+        if self.filter_mode:
+            prompt = f"  / {self.query}█"
+            self._put(h - 1, 0, prompt.ljust(w), self._attr(PAIR_INPUT, curses.A_BOLD))
+            return
+        count = f"{self.selected + 1}/{len(self.filtered)}" if self.filtered else "0/0"
+        footer = (
+            f"  ↑↓ navigate   enter launch   / filter   c clone   r rescan   q quit   [{count}]"
+        )
+        self._put(h - 1, 0, footer.ljust(w), self._attr(PAIR_CHROME))
+
+    def _draw_clone_overlay(self, h: int, w: int) -> None:
         box_w = min(w - 4, 70)
-        box_h = 7
-        box_y = max(1, h // 2 - box_h // 2)
+        box_h = 6
+        box_y = max(1, (h - box_h) // 2)
         box_x = (w - box_w) // 2
+        inner = box_w - 4
+        dim = self._attr(PAIR_DIM)
 
-        # Shadow / backdrop rows
-        for row in range(box_y, box_y + box_h):
-            self.stdscr.attron(curses.color_pair(5))
-            try:
-                self.stdscr.addstr(row, box_x, ' ' * box_w)
-            except curses.error:
-                pass
-            self.stdscr.attroff(curses.color_pair(5))
+        for row in range(box_h):
+            self._put(box_y + row, box_x, " " * box_w, dim)
 
-        def put(row, col, text, pair, attrs=0):
-            self.stdscr.attron(curses.color_pair(pair) | attrs)
-            try:
-                self.stdscr.addstr(box_y + row, box_x + col, text[:(box_w - col)])
-            except curses.error:
-                pass
-            self.stdscr.attroff(curses.color_pair(pair) | attrs)
-
-        put(0, 0, f'  Clone a GitHub repo into {CLONE_ROOT.name}/  '.ljust(box_w),
-            1, curses.A_BOLD)
-        put(1, 0, '', 5)
-        put(2, 2, 'Repo name  (or user/repo):', 5)
-        put(3, 2, f'  {self.clone_input}█'.ljust(box_w - 4), 4, curses.A_BOLD)
-        put(4, 0, '', 5)
+        title = f"  Clone a GitHub repo into {display_path(self.config.clone_dir)}/"
+        self._put(box_y, box_x, title[:box_w].ljust(box_w), self._attr(PAIR_CHROME, curses.A_BOLD))
+        self._put(box_y + 2, box_x + 2, "Repo name, user/repo or URL:"[:inner], dim)
+        typed = f"{self.clone_input}█"[-(inner - 2) :]
+        self._put(box_y + 3, box_x + 2, f"  {typed}", self._attr(PAIR_INPUT, curses.A_BOLD))
 
         if self.clone_status:
-            pair = 6 if self.clone_error else 3
-            put(5, 2, self.clone_status[:(box_w - 4)], pair)
+            pair = PAIR_ERROR if self.clone_error else PAIR_ROW
+            self._put(box_y + 5, box_x + 2, self.clone_status[:inner], self._attr(pair))
         else:
-            put(5, 2, 'enter confirm   esc cancel', 5)
+            self._put(box_y + 5, box_x + 2, "enter confirm   esc cancel"[:inner], dim)
 
-        self.stdscr.refresh()
+    # ── Actions ─────────────────────────────────────────────────────────────
 
-    def do_clone(self):
-        """Run git clone from the input, then launch claude in the new dir."""
-        repo = self.clone_input.strip()
-        if not repo:
-            return
-
-        # Resolve to a full SSH URL if only a short name was given
-        if '/' not in repo:
-            repo = f'{GITHUB_USER}/{repo}'
-        if not repo.startswith(('git@', 'http://', 'https://')):
-            ssh_url = f'git@github.com:{repo}.git'
-        else:
-            ssh_url = repo
-
-        # Derive local dir name from repo slug
-        name = repo.rstrip('/').split('/')[-1]
-        if name.endswith('.git'):
-            name = name[:-4]
-        dest = CLONE_ROOT / name
-
-        self.clone_status = f'Cloning {ssh_url} …'
-        self.clone_error = False
+    def _set_clone_status(self, message: str, error: bool = False) -> None:
+        self.clone_status = message
+        self.clone_error = error
         self.draw()
 
+    def do_clone(self):
+        """Clone the repo named in the prompt.
+
+        Returns a Launch on success; on failure sets the status line and
+        returns None so the prompt stays open.
+        """
+        text = self.clone_input.strip()
+        if is_short_repo_name(text) and not self.github_user:
+            self._set_clone_status("Looking up GitHub user…")
+            self.github_user = detect_github_user()
         try:
-            result = subprocess.run(
-                ['git', 'clone', ssh_url, str(dest)],
-                capture_output=True, text=True, timeout=120
-            )
-        except subprocess.TimeoutExpired:
-            self.clone_status = 'Error: clone timed out'
-            self.clone_error = True
-            return
+            url, destination = resolve_clone(text, self.config.clone_dir, self.github_user)
+        except CloneError as exc:
+            self._set_clone_status(f"Error: {exc}", error=True)
+            return None
 
-        if result.returncode != 0:
-            msg = (result.stderr or result.stdout).strip().splitlines()[-1]
-            self.clone_status = f'Error: {msg}'
-            self.clone_error = True
-            return
+        self._set_clone_status(f"Cloning {url} …")
+        error = run_clone(url, destination)
+        if error:
+            self._set_clone_status(f"Error: {error}", error=True)
+            return None
+        clear_cache()  # so the next scan picks the new project up
+        return Launch(destination, resume=False)
 
-        # Success — leave curses and launch claude fresh (no --continue)
-        curses.endwin()
-        os.chdir(dest)
-        print(f'\n  Cloned → {dest}\n')
-        os.execv(CLAUDE_BINARY, [CLAUDE_BINARY, '--dangerously-skip-permissions'])
+    def _reset_clone_prompt(self, active: bool) -> None:
+        self.clone_mode = active
+        self.clone_input = ""
+        self.clone_status = ""
+        self.clone_error = False
 
-    def launch(self):
-        if not self.filtered:
-            return
-        target = self.filtered[self.selected]
-        curses.endwin()
-        os.chdir(target)
-        print(f'\n  → {fmt(target)}\n')
-        args = [CLAUDE_BINARY, '--dangerously-skip-permissions']
-        if has_conversations(target):
-            args.insert(1, '--continue')
-        os.execv(CLAUDE_BINARY, args)
+    def _handle_clone_key(self, key: int):
+        if key == KEY_ESC:
+            self._reset_clone_prompt(active=False)
+        elif key in KEYS_ENTER:
+            if self.clone_input.strip():
+                return self.do_clone()
+        elif key in KEYS_BACKSPACE:
+            self.clone_input = self.clone_input[:-1]
+            self.clone_status = ""
+            self.clone_error = False
+        elif 32 <= key <= 126:
+            self.clone_input += chr(key)
+            self.clone_status = ""
+            self.clone_error = False
+        return None
+
+    def _handle_filter_key(self, key: int) -> None:
+        if key in KEYS_ENTER:
+            self.filter_mode = False
+        elif key == KEY_ESC:
+            self.query = ""
+            self.filter_mode = False
+            self.apply_filter()
+        elif key in KEYS_BACKSPACE:
+            self.query = self.query[:-1]
+            self.apply_filter()
+        elif 32 <= key <= 126:
+            self.query += chr(key)
+            self.apply_filter()
+
+    def _handle_list_key(self, key: int):
+        last = len(self.filtered) - 1
+        if key in (curses.KEY_UP, ord("k")):
+            self.selected = max(0, self.selected - 1)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            self.selected = max(0, min(last, self.selected + 1))
+        elif key == curses.KEY_PPAGE:
+            self.selected = max(0, self.selected - self._page_size())
+        elif key == curses.KEY_NPAGE:
+            self.selected = max(0, min(last, self.selected + self._page_size()))
+        elif key == curses.KEY_HOME:
+            self.selected = 0
+        elif key == curses.KEY_END:
+            self.selected = max(0, last)
+        elif key == ord("/"):
+            self.filter_mode = True
+        elif key in (ord("r"), ord("R")):
+            self.start_search(force_rescan=True)
+        elif key in (ord("c"), ord("C")):
+            self._reset_clone_prompt(active=True)
+        elif key in KEYS_ENTER and self.filtered and not self.loading:
+            target = self.filtered[self.selected]
+            return Launch(target, resume=has_conversations(target))
+        return None
 
     def run(self):
-        self.start_search()
-
+        """Event loop. Returns a Launch to run after curses exits, or None to quit."""
+        self.start_search(force_rescan=self.force_rescan)
         while True:
+            self._collect_scan()
             self.draw()
             key = self.stdscr.getch()
+            if key == -1:  # timeout: just redraw
+                continue
 
-            if key == -1:
-                continue  # timeout, redraw (for spinner)
-
+            launch = None
             if self.clone_mode:
-                if key in (27,):  # ESC — cancel
-                    self.clone_mode = False
-                    self.clone_input = ''
-                    self.clone_status = ''
-                    self.clone_error = False
-                elif key in (curses.KEY_ENTER, 10, 13):
-                    if self.clone_input.strip():
-                        self.do_clone()
-                        # do_clone either exec'd or set an error; if error, stay in clone mode
-                elif key in (curses.KEY_BACKSPACE, 127, 8):
-                    self.clone_input = self.clone_input[:-1]
-                    self.clone_status = ''
-                    self.clone_error = False
-                elif 32 <= key <= 126:
-                    self.clone_input += chr(key)
-                    self.clone_status = ''
-                    self.clone_error = False
+                launch = self._handle_clone_key(key)
             elif self.filter_mode:
-                if key in (curses.KEY_ENTER, 10, 13):
-                    self.filter_mode = False
-                elif key in (27,):  # ESC — clear filter
-                    self.query = ''
-                    self.filter_mode = False
-                    self.apply_filter()
-                elif key in (curses.KEY_BACKSPACE, 127, 8):
-                    self.query = self.query[:-1]
-                    self.apply_filter()
-                elif 32 <= key <= 126:
-                    self.query += chr(key)
-                    self.apply_filter()
+                self._handle_filter_key(key)
+            elif key in (ord("q"), ord("Q"), KEY_ESC):
+                return None
             else:
-                if key in (ord('q'), ord('Q'), 27):
-                    curses.endwin()
-                    sys.exit(0)
-                elif key in (curses.KEY_UP, ord('k')):
-                    if self.selected > 0:
-                        self.selected -= 1
-                elif key in (curses.KEY_DOWN, ord('j')):
-                    if self.filtered and self.selected < len(self.filtered) - 1:
-                        self.selected += 1
-                elif key in (curses.KEY_PPAGE,):  # Page Up
-                    h, _ = self.stdscr.getmaxyx()
-                    self.selected = max(0, self.selected - (h - 3))
-                elif key in (curses.KEY_NPAGE,):  # Page Down
-                    h, _ = self.stdscr.getmaxyx()
-                    if self.filtered:
-                        self.selected = min(len(self.filtered) - 1, self.selected + (h - 3))
-                elif key in (curses.KEY_HOME,):
-                    self.selected = 0
-                elif key in (curses.KEY_END,):
-                    if self.filtered:
-                        self.selected = len(self.filtered) - 1
-                elif key == ord('/'):
-                    self.filter_mode = True
-                elif key in (ord('r'), ord('R')):
-                    self.start_search(force_rescan=True)
-                elif key in (ord('c'), ord('C')):
-                    self.clone_mode = True
-                    self.clone_input = ''
-                    self.clone_status = ''
-                    self.clone_error = False
-                elif key in (curses.KEY_ENTER, 10, 13):
-                    self.launch()
+                launch = self._handle_list_key(key)
+            if launch is not None:
+                return launch
 
 
-def main():
+# ── Entry point ─────────────────────────────────────────────────────────────
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
     try:
-        curses.wrapper(lambda s: App(s).run())
+        config = resolve_config(args)
+        if args.list:
+            for project in load_projects(config.search_root, force_rescan=args.rescan):
+                print(project)
+            return 0
+        claude_bin = resolve_claude_bin(config.claude_bin)
+    except ConfigError as exc:
+        print(f"cgo: error: {exc}", file=sys.stderr)
+        return 2
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("cgo: error: the picker needs an interactive terminal (try --list)", file=sys.stderr)
+        return 2
+
+    try:
+        locale.setlocale(locale.LC_ALL, "")  # lets curses draw the non-ASCII glyphs
+    except locale.Error:
+        pass  # unsupported locale: stay in the C locale
+    try:
+        launch = curses.wrapper(lambda stdscr: App(stdscr, config, args.rescan).run())
     except KeyboardInterrupt:
-        pass
+        return 130
+    except curses.error as exc:
+        print(f"cgo: error: terminal problem: {exc}", file=sys.stderr)
+        return 1
+
+    if launch is None:
+        return 0
+    return exec_claude(claude_bin, launch, config.skip_permissions)
 
 
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    sys.exit(main())
